@@ -95,13 +95,17 @@ pub fn input(allocator: Allocator) Str {
             break;
         } else if (ch == 8 or ch == 127) {
             // ^H (ASCII 8) 或 ^? (ASCII 127) - 删除最后一个字符
+            // UTF-8 多字节字符需整体删除：跳过尾随的 continuation bytes (0x80..0xBF)
             if (len > 0) {
                 len -= 1;
+                while (len > 0 and (buf[len] & 0xC0) == 0x80) {
+                    len -= 1;
+                }
                 // 回显删除效果：退格 + 空格 + 退格
                 stdout.print("\x08 \x08", .{}) catch {};
             }
-        } else if (ch >= 32 and ch < 127) {
-            // 可打印 ASCII 字符
+        } else if (ch >= 32 and ch != 127) {
+            // 可打印 ASCII 及 UTF-8 多字节序列的每个字节（中文等非 ASCII 输入）
             if (len < buf.len - 1) {
                 buf[len] = ch;
                 len += 1;
@@ -235,7 +239,9 @@ pub const File = struct {
 
     pub fn open(allocator: Allocator, path: Str, mode: Str, source_loc: Str) !Self {
         if (std.mem.eql(u8, mode.data, "w") or std.mem.eql(u8, mode.data, "a")) {
-            const file = std.fs.cwd().createFile(path.data, .{ .truncate = false });
+            // "w" 截断已有内容（与 Python 一致），"a" 保留并追加
+            const truncate = std.mem.eql(u8, mode.data, "w");
+            const file = std.fs.cwd().createFile(path.data, .{ .truncate = truncate });
             if (file) |f| {
                 return Self{
                     .file = f,
@@ -269,7 +275,11 @@ pub const File = struct {
 
     pub fn read(self: *const Self) Str {
         var file = @constCast(&self.file);
-        const content = file.readToEndAlloc(std.heap.page_allocator, 1024 * 1024) catch unreachable;
+        // 上限 512 MiB；超限/读错时明确报错退出，不可用 unreachable（Release 下为 UB/段错误）
+        const content = file.readToEndAlloc(std.heap.page_allocator, 512 * 1024 * 1024) catch |err| {
+            std.debug.print("Error: failed to read file: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
         return Str{
             .data = content,
             .allocator = std.heap.page_allocator,
