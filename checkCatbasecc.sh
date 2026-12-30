@@ -34,6 +34,7 @@ echo "========================================" | tee -a "$RESULTS_FILE"
 echo "" | tee -a "$RESULTS_FILE"
 
 # 获取所有 .cat 文件
+shopt -s nullglob
 cat_files=()
 for f in "$EXAMPLES_DIR"/*.cat; do
     basename_file="$(basename "$f")"
@@ -118,9 +119,9 @@ for cat_file in "${sorted[@]}"; do
                 FAILED_TESTS+=("$filename")
             fi
         else
-            echo -e "${YELLOW}⚠ 可执行文件不存在，跳过运行${NC}" | tee -a "$RESULTS_FILE"
-            ((skipped++))
-            SKIPPED_TESTS+=("$filename")
+            echo -e "${RED}✗ 编译成功但可执行文件不存在${NC}" | tee -a "$RESULTS_FILE"
+            ((failed++))
+            FAILED_TESTS+=("$filename (无可执行文件)")
         fi
     else
         echo -e "${RED}✗ 编译失败${NC}" | tee -a "$RESULTS_FILE"
@@ -183,9 +184,15 @@ echo -e "失败:   ${RED}$failed${NC}" | tee -a "$RESULTS_FILE"
 echo -e "跳过:   ${YELLOW}$skipped${NC}" | tee -a "$RESULTS_FILE"
 echo "" | tee -a "$RESULTS_FILE"
 
-if [[ $failed -eq 0 ]]; then
+if [[ $total -eq 0 ]]; then
+    echo -e "${RED}没有找到任何测试文件！${NC}" | tee -a "$RESULTS_FILE"
+    exit 1
+elif [[ $failed -eq 0 && $passed -gt 0 ]]; then
     echo -e "${GREEN}所有测试通过！${NC}" | tee -a "$RESULTS_FILE"
     exit 0
+elif [[ $failed -eq 0 ]]; then
+    echo -e "${RED}没有任何测试实际通过（全部被跳过）！${NC}" | tee -a "$RESULTS_FILE"
+    exit 1
 else
     echo -e "${RED}有 $failed 个测试失败！${NC}" | tee -a "$RESULTS_FILE"
     echo "详细信息请查看: $RESULTS_FILE"
