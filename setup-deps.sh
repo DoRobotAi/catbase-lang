@@ -33,10 +33,14 @@ echo "Installation path: $ZIG_INSTALL_PATH"
 
 # Check if dependencies are already installed
 if [ -f "$ZIG_INSTALL_PATH/zig" ]; then
-    echo "Dependencies are already installed at $ZIG_INSTALL_PATH"
-    echo "Version: $($ZIG_INSTALL_PATH/zig version)"
-    echo "No installation needed."
-    exit 0
+    if version="$("$ZIG_INSTALL_PATH/zig" version 2>/dev/null)"; then
+        echo "Dependencies are already installed at $ZIG_INSTALL_PATH"
+        echo "Version: $version"
+        echo "No installation needed."
+        exit 0
+    fi
+    echo "Error: $ZIG_INSTALL_PATH/zig exists but does not run" >&2
+    exit 1
 fi
 
 echo "Dependencies not found at $ZIG_INSTALL_PATH, will install..."
@@ -83,17 +87,18 @@ fi
 # Clean up
 rm -f "$TAR_FILE"
 
-echo "Dependencies installed successfully!"
-echo ""
-
-# Verify installation
-if [ -f "$ZIG_INSTALL_PATH/zig" ]; then
-    echo "Verification:"
-    "$ZIG_INSTALL_PATH/zig" version
-else
-    echo "Warning: zig executable not found at $ZIG_INSTALL_PATH/zig"
+# Verify installation before claiming success
+if [ ! -x "$ZIG_INSTALL_PATH/zig" ]; then
+    echo "Error: zig executable not found at $ZIG_INSTALL_PATH/zig" >&2
+    exit 1
+fi
+echo "Verification:"
+if ! "$ZIG_INSTALL_PATH/zig" version; then
+    echo "Error: installed zig at $ZIG_INSTALL_PATH/zig does not run" >&2
+    exit 1
 fi
 
 echo ""
+echo "Dependencies installed successfully!"
 echo "Installation complete!"
 echo "You can now use CatBase compiler."
