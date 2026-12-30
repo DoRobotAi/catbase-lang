@@ -1826,6 +1826,21 @@ pub const Response = struct {
     }
 };
 
+/// Read until EOF into heap memory. HTTP responses must never be returned
+/// as slices of a stack buffer: the caller outlives this frame.
+fn readAllStream(allocator: Allocator, stream: std.net.Stream) ![]u8 {
+    var list = std.ArrayList(u8).init(allocator);
+    errdefer list.deinit();
+    var chunk: [8192]u8 = undefined;
+    while (true) {
+        const n = try stream.read(&chunk);
+        if (n == 0) break;
+        if (list.items.len + n > 64 * 1024 * 1024) return error.StreamTooLong;
+        try list.appendSlice(chunk[0..n]);
+    }
+    return list.toOwnedSlice();
+}
+
 fn isWhitespace(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\n' or c == '\r';
 }
@@ -2151,30 +2166,13 @@ pub fn httpPost(allocator: Allocator, url: Str, headers: Str, json_data: anytype
 
     defer stream.close();
 
-    var buffer: [65536]u8 = undefined;
-    var total_read: usize = 0;
-    var chunk_buf: [8192]u8 = undefined;
-    var bytes_read: usize = 0;
-
-    while (true) {
-        if (stream.read(&chunk_buf)) |b| {
-            bytes_read = b;
-        } else |_| {
-            stream.close();
-            return error.Timeout;
-        }
-        if (bytes_read == 0) break;
-
-        if (total_read + bytes_read > buffer.len) break;
-        @memcpy(buffer[total_read .. total_read + bytes_read], chunk_buf[0..bytes_read]);
-        total_read += bytes_read;
-
-        if (total_read >= 4 and std.mem.eql(u8, buffer[total_read - 4 .. total_read], "\r\n\r\n")) {
-            break;
-        }
-    }
-
-    const response_body = extractBody(buffer[0..total_read]);
+    // Connection: close was requested, so EOF ends the response. The old
+    // code read into a 64 KiB stack buffer, stopped at the header
+    // terminator (truncating bodies), and returned a body slice pointing
+    // into that dead stack frame.
+    const raw = readAllStream(allocator, stream) catch return error.Timeout;
+    defer allocator.free(raw);
+    const response_body = extractBody(allocator, raw);
     return Response.init(allocator, response_body.status_code, response_body.body);
 }
 
@@ -2219,7 +2217,7 @@ fn parseStatusCode(line: []u8) u16 {
     return std.fmt.parseInt(u16, status_str, 10) catch 500;
 }
 
-fn extractBody(response: []u8) struct { status_code: u16, body: Str } {
+fn extractBody(allocator: Allocator, response: []u8) struct { status_code: u16, body: Str } {
     const idx = std.mem.indexOf(u8, response, "\r\n\r\n") orelse response.len;
     const header_part = response[0..idx];
     const body_start = idx + 4;
@@ -2229,11 +2227,12 @@ fn extractBody(response: []u8) struct { status_code: u16, body: Str } {
 
     const status_code = parseStatusCode(status_line);
 
-    const body_content = response[body_start..];
+    const body_content = if (body_start <= response.len) response[body_start..] else response[response.len..];
 
     return .{
         .status_code = status_code,
-        .body = Str{ .data = body_content, .allocator = undefined, .borrowed = true },
+        // Owned heap copy: `response` is freed by the caller.
+        .body = Str.init(allocator, body_content) catch unreachable,
     };
 }
 
@@ -2270,33 +2269,16 @@ pub fn httpPostAdvanced(allocator: Allocator, url: Str, body: Str, headers: Str,
     }) catch unreachable;
     defer allocator.free(request);
 
+    // This function returns Str, not an error union: `return error.Timeout`
+    // here did not compile when the function was actually referenced.
     stream.writeAll(request) catch {
-        stream.close();
-        return error.Timeout;
+        return Str.init(allocator, "") catch unreachable;
     };
 
-    var buffer: [65536]u8 = undefined;
-    var total_read: usize = 0;
-    var chunk_buf: [8192]u8 = undefined;
-
-    while (true) {
-        const bytes_read = stream.read(&chunk_buf) catch unreachable;
-        if (bytes_read == 0) break;
-
-        if (total_read + bytes_read > buffer.len) break;
-        @memcpy(buffer[total_read .. total_read + bytes_read], chunk_buf[0..bytes_read]);
-        total_read += bytes_read;
-
-        if (total_read >= 4 and std.mem.eql(u8, buffer[total_read - 4 .. total_read], "\r\n\r\n")) {
-            break;
-        }
-    }
-
-    return Str{
-        .data = buffer[0..total_read],
-        .allocator = allocator,
-        .borrowed = true,
+    const raw = readAllStream(allocator, stream) catch {
+        return Str.init(allocator, "") catch unreachable;
     };
+    return Str.fromOwned(allocator, raw);
 }
 
 // Str 的 hash 函数
@@ -3210,9 +3192,8 @@ pub fn httpGet(allocator: Allocator, url: Str, timeout_secs: u32) !Str {
         return error.HostUnreachable;
     }
 
-    defer std.posix.close(sockfd);
-
-    // 将 socket 转换为流
+    // 将 socket 转换为流 (stream.close() owns the fd; closing sockfd
+    // separately as well panicked with BADF unreachable)
     const stream = std.net.Stream{ .handle = sockfd };
     defer stream.close();
 
@@ -3224,13 +3205,8 @@ pub fn httpGet(allocator: Allocator, url: Str, timeout_secs: u32) !Str {
 
     try stream.writeAll(request);
 
-    var buffer: [8192]u8 = undefined;
-    const bytes_read = try stream.read(&buffer);
-    return Str{
-        .data = buffer[0..bytes_read],
-        .allocator = allocator,
-        .borrowed = true,
-    };
+    const raw = try readAllStream(allocator, stream);
+    return Str.fromOwned(allocator, raw);
 }
 
 // ============================ WebSocket ============================
@@ -4138,18 +4114,15 @@ pub fn httpPostJson(allocator: Allocator, url: Str, body: Str) Str {
     }) catch unreachable;
     defer allocator.free(request);
 
+    // Returns Str, not an error union (see httpPostAdvanced).
     stream.writeAll(request) catch {
-        stream.close();
-        return error.Timeout;
+        return Str.init(allocator, "") catch unreachable;
     };
 
-    var buffer: [8192]u8 = undefined;
-    const bytes_read = stream.read(&buffer) catch unreachable;
-    return Str{
-        .data = buffer[0..bytes_read],
-        .allocator = allocator,
-        .borrowed = true,
+    const raw = readAllStream(allocator, stream) catch {
+        return Str.init(allocator, "") catch unreachable;
     };
+    return Str.fromOwned(allocator, raw);
 }
 
 // ============================ 音频录音和播放 ============================
