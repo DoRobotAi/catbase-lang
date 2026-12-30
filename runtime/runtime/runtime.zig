@@ -73,6 +73,8 @@ fn restoreTerminal() void {
     if (!termios_saved) return;
     const fd = cunistd.STDIN_FILENO;
     _ = ctermios.tcsetattr(fd, ctermios.TCSANOW, &original_termios);
+    // 清标志，否则第二次 input() 时 setupRawMode 直接返回，终端停在 canonical+echo
+    termios_saved = false;
 }
 
 // 手动读取一行输入，支持 backspace 删除
@@ -1565,22 +1567,24 @@ pub const Str = struct {
             try parts.append(part);
         }
 
+        // Python 语义：从右切 maxsplit 次，左侧剩余部分整体保留
+        // "a,b,c".rsplit(",", 1) == ["a,b", "c"]
         const split_count = @min(@as(usize, @intCast(maxsplit)) + 1, parts.items.len);
         const last_part_start = parts.items.len - split_count + 1;
 
-        for (parts.items[0..last_part_start]) |part| {
-            const item = try init(allocator, part);
-            try list.append(item);
-        }
-
-        if (last_part_start < parts.items.len) {
+        if (last_part_start > 0) {
             var joined = std.ArrayList(u8).init(allocator);
             defer joined.deinit();
-            for (parts.items[last_part_start..], 0..) |part, i| {
+            for (parts.items[0..last_part_start], 0..) |part, i| {
                 if (i > 0) try joined.appendSlice(sep.data);
                 try joined.appendSlice(part);
             }
             const item = try init(allocator, joined.items);
+            try list.append(item);
+        }
+
+        for (parts.items[last_part_start..]) |part| {
+            const item = try init(allocator, part);
             try list.append(item);
         }
 

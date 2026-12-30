@@ -17,7 +17,8 @@
       {
         "id": "catbase",
         "aliases": ["CatBase"],
-        "extensions": [".cat"]
+        "extensions": [".cat"],
+        "configuration": "./language-configuration.json"
       }
     ],
     "grammars": [

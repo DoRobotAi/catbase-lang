@@ -1,2 +1,3 @@
 *.zig linguist-vendored
-*.cat linguist-language=Pythonbin/* linguist-vendored
+*.cat linguist-language=Python
+bin/* linguist-vendored
