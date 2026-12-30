@@ -1866,6 +1866,9 @@ pub fn List(comptime T: type) type {
         }
 
         pub fn set(self: *Self, idx: usize, value: T) void {
+            if (comptime std.meta.hasFn(T, "deinit")) {
+                self.items.items[idx].deinit();
+            }
             self.items.items[idx] = value;
         }
 
@@ -1875,19 +1878,34 @@ pub fn List(comptime T: type) type {
             if (idx >= self.items.items.len) {
                 return;
             }
-            _ = self.items.orderedRemove(idx);
+            var removed = self.items.orderedRemove(idx);
+            if (comptime std.meta.hasFn(T, "deinit")) {
+                removed.deinit();
+            }
         }
 
         /// 清空所有元素（保留容量）
         pub fn clear(self: *Self) void {
+            if (comptime std.meta.hasFn(T, "deinit")) {
+                for (self.items.items) |*item| {
+                    item.deinit();
+                }
+            }
             self.items.clearRetainingCapacity();
         }
 
         pub fn clone(self: *Self) !Self {
             var new = Self.init(self.allocator);
             errdefer new.deinit();
-            for (self.items.items) |item| {
-                try new.append(item);
+            for (self.items.items) |*item| {
+                // Deep-copy owning elements (Str/List/Dict): a shallow copy
+                // shares the heap buffer, so deinit() on both lists frees
+                // it twice.
+                if (comptime std.meta.hasFn(T, "clone")) {
+                    try new.append(try item.clone());
+                } else {
+                    try new.append(item.*);
+                }
             }
             return new;
         }
@@ -2430,17 +2448,50 @@ pub fn Dict(comptime K: type, comptime V: type) type {
         }
 
         pub fn deinit(self: *Self) void {
-            if (comptime std.meta.hasFn(V, "deinit")) {
-                var it = self.map.iterator();
-                while (it.next()) |entry| {
+            var it = self.map.iterator();
+            while (it.next()) |entry| {
+                if (comptime std.meta.hasFn(K, "deinit")) {
+                    entry.key_ptr.*.deinit();
+                }
+                if (comptime std.meta.hasFn(V, "deinit")) {
                     entry.value_ptr.*.deinit();
                 }
             }
             self.map.deinit();
         }
 
+        pub fn clone(self: *Self) !Self {
+            var new = Self.init(self.allocator);
+            errdefer new.deinit();
+            var it = self.map.iterator();
+            while (it.next()) |entry| {
+                const key_copy = if (comptime std.meta.hasFn(K, "clone"))
+                    try entry.key_ptr.*.clone()
+                else
+                    entry.key_ptr.*;
+                errdefer {
+                    var k = key_copy;
+                    if (comptime std.meta.hasFn(K, "deinit")) k.deinit();
+                }
+                const value_copy = if (comptime std.meta.hasFn(V, "clone"))
+                    try entry.value_ptr.*.clone()
+                else
+                    entry.value_ptr.*;
+                try new.map.put(key_copy, value_copy);
+            }
+            return new;
+        }
+
         pub fn put(self: *Self, key: K, value: V) !void {
-            try self.map.put(key, value);
+            const gop = try self.map.getOrPut(key);
+            if (gop.found_existing) {
+                // The map keeps the original key; free the duplicate key
+                // and the replaced value instead of leaking both.
+                var dup_key = key;
+                if (comptime std.meta.hasFn(K, "deinit")) dup_key.deinit();
+                if (comptime std.meta.hasFn(V, "deinit")) gop.value_ptr.*.deinit();
+            }
+            gop.value_ptr.* = value;
         }
 
         pub fn get(self: *const Self, key: K) ?V {
@@ -2459,7 +2510,12 @@ pub fn Dict(comptime K: type, comptime V: type) type {
         }
 
         pub fn remove(self: *Self, key: K) void {
-            _ = self.map.remove(key);
+            if (self.map.fetchRemove(key)) |kv| {
+                var k = kv.key;
+                var v = kv.value;
+                if (comptime std.meta.hasFn(K, "deinit")) k.deinit();
+                if (comptime std.meta.hasFn(V, "deinit")) v.deinit();
+            }
         }
 
         pub fn len(self: *const Self) usize {
@@ -2470,7 +2526,16 @@ pub fn Dict(comptime K: type, comptime V: type) type {
             var list = List(K).init(self.allocator);
             var it = self.map.iterator();
             while (it.next()) |entry| {
-                list.append(entry.key_ptr.*) catch {};
+                // Deep copy: the returned list owns its elements, so a
+                // shallow copy would free the dict's keys on deinit.
+                const item = if (comptime std.meta.hasFn(K, "clone"))
+                    entry.key_ptr.*.clone() catch continue
+                else
+                    entry.key_ptr.*;
+                list.append(item) catch {
+                    var owned = item;
+                    if (comptime std.meta.hasFn(K, "deinit")) owned.deinit();
+                };
             }
             return list;
         }
@@ -2479,7 +2544,14 @@ pub fn Dict(comptime K: type, comptime V: type) type {
             var list = List(V).init(self.allocator);
             var it = self.map.iterator();
             while (it.next()) |entry| {
-                list.append(entry.value_ptr.*) catch {};
+                const item = if (comptime std.meta.hasFn(V, "clone"))
+                    entry.value_ptr.*.clone() catch continue
+                else
+                    entry.value_ptr.*;
+                list.append(item) catch {
+                    var owned = item;
+                    if (comptime std.meta.hasFn(V, "deinit")) owned.deinit();
+                };
             }
             return list;
         }
